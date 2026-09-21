@@ -1,0 +1,285 @@
+# =============================================================================
+# Terraform apply (multi-environment, single pipeline)
+# =============================================================================
+# Deploys the same main-branch code to one or more environments in order, one
+# TFC workspace (and state) per environment.
+#
+# The environment name drives everything: the tfvars file (<env>.tfvars or
+# envs/<env>.tfvars), the TFC workspace (<prefix>-<env>), and — via the job's
+# `environment:` key — which Azure subscription the run targets.
+#
+# Ordering: max-parallel 1 serializes the matrix in the order given, and
+# fail-fast cancels the remaining environments when one fails. GitHub does not
+# contractually guarantee matrix dispatch order; if promotion order has to be
+# enforced rather than conventional, use explicit jobs chained with `needs:`.
+#
+# Config, per GitHub Environment (Settings -> Environments -> <env>):
+#   Variable  TF_CLOUD_PROJECT          project holding this env's workspace
+# Approval gates belong on the Environment (required reviewers), not here.
+#
+# The workspace must exist before the first run, carry the tag from the cloud
+# block in providers.tf, and hold these env-category variables:
+#   TFC_AZURE_PROVIDER_AUTH  true
+#   TFC_AZURE_RUN_CLIENT_ID  Entra app the run federates into
+#   ARM_TENANT_ID            this env's tenant
+#   ARM_SUBSCRIPTION_ID      this env's subscription
+# Nothing here creates or configures it — see README section 10.
+#
+# Repo or org level:
+#   Secret    TF_API_TOKEN              authenticates the remote run
+#   Variable  TF_CLOUD_ORGANIZATION     TFC org slug
+#   Variable  TFC_WORKSPACE_PREFIX      workspace name prefix; must carry the
+#                                       repo scope, and cannot change after the
+#                                       first apply
+#
+# Entra federated credentials: subjects are exact-match, no wildcards, and TFC
+# issues a different subject per run phase. Each env needs two credentials on
+# its app registration:
+#   organization:<ORG>:project:<PROJECT>:workspace:<PREFIX>-<ENV>:run_phase:plan
+#   organization:<ORG>:project:<PROJECT>:workspace:<PREFIX>-<ENV>:run_phase:apply
+# Each job's summary prints the exact strings for the env it ran.
+
+name: Terraform Apply
+
+on:
+  workflow_dispatch:
+    inputs:
+      environments:
+        description: "Environments to deploy, in promotion order (comma-separated)"
+        type: string
+        default: nonprod,prod
+      plan_only:
+        description: "Stop after plan"
+        type: boolean
+        default: false
+      destroy:
+        description: "Destroy after apply (blocked on protected envs)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Validates every environment up front, so a typo in the third env fails
+  # before the first one deploys.
+  resolve:
+    name: resolve environments
+    runs-on: ubuntu-22.04
+    outputs:
+      environments: ${{ steps.parse.outputs.environments }}
+    env:
+      ENVIRONMENTS: ${{ inputs.environments }}
+      PROTECTED_ENVS: ${{ vars.TFC_PROTECTED_ENVS || 'prod' }}
+      DESTROY: ${{ inputs.destroy }}
+      WS_PREFIX: ${{ vars.TFC_WORKSPACE_PREFIX }}
+      REPO_NAME: ${{ github.event.repository.name }}
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+
+      # The workspace name is the state location. An unset or mismatched prefix
+      # still runs: it just points at a different workspace, so two repos that
+      # both leave it at a shared default share one state file. No default here,
+      # and the prefix has to carry this repo's scope.
+      - name: Check workspace prefix
+        env:
+          TFC_TOKEN: ${{ secrets.TF_API_TOKEN }}
+          ORG: ${{ vars.TF_CLOUD_ORGANIZATION }}
+        run: |
+          set -euo pipefail
+          [[ -n "$TFC_TOKEN" ]] || { echo "::error::secrets.TF_API_TOKEN is not set"; exit 1; }
+          [[ -n "$ORG" ]] || { echo "::error::vars.TF_CLOUD_ORGANIZATION is not set"; exit 1; }
+          SCOPE="${REPO_NAME#tf-deploy-}"
+          if [[ -z "$WS_PREFIX" ]]; then
+            echo "::error::vars.TFC_WORKSPACE_PREFIX is not set. Set it to '$SCOPE' at repo or org level before the first run — changing it later strands the old workspaces and their state."
+            exit 1
+          fi
+          case "$WS_PREFIX" in
+            "$SCOPE"|*"-$SCOPE") ;;
+            *)
+              echo "::error::TFC_WORKSPACE_PREFIX is '$WS_PREFIX', which does not carry this repo's scope '$SCOPE' (from repo '$REPO_NAME'). Rename one or the other — see README section 2."
+              exit 1
+              ;;
+          esac
+
+      - name: Parse and validate
+        id: parse
+        run: |
+          set -euo pipefail
+          JSON="$(jq -Rc 'split(",")|map(gsub("^\\s+|\\s+$";""))|map(select(length>0))' <<<"$ENVIRONMENTS")"
+
+          COUNT="$(jq 'length' <<<"$JSON")"
+          [[ "$COUNT" -gt 0 ]] || { echo "::error::no environments given"; exit 1; }
+          [[ "$COUNT" == "$(jq 'unique|length' <<<"$JSON")" ]] \
+            || { echo "::error::duplicate environment in '$ENVIRONMENTS'"; exit 1; }
+
+          # The set of tfvars files in the repo is the env allowlist.
+          BAD=0
+          while read -r e; do
+            if [[ ! "$e" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]]; then
+              echo "::error::environment '$e' must be lowercase alphanumeric/dash"; BAD=1; continue
+            fi
+            if [[ ! -f "$e.tfvars" && ! -f "envs/$e.tfvars" ]]; then
+              echo "::error::no tfvars for '$e' (looked for $e.tfvars, envs/$e.tfvars)"; BAD=1; continue
+            fi
+            if [[ "$DESTROY" == "true" ]]; then
+              for p in $PROTECTED_ENVS; do
+                [[ "$e" == "$p" ]] && { echo "::error::destroy is blocked on protected env '$e' (vars.TFC_PROTECTED_ENVS)"; BAD=1; }
+              done
+            fi
+          done < <(jq -r '.[]' <<<"$JSON")
+
+          if [[ "$BAD" != "0" ]]; then
+            echo "Deployable environments in this repo:"
+            shopt -s nullglob
+            for f in ./*.tfvars envs/*.tfvars; do basename "$f" .tfvars; done | sort -u | sed 's/^/  - /'
+            exit 1
+          fi
+
+          if [[ "$COUNT" -gt 1 ]] && ! grep -qE '^[[:space:]]*tags[[:space:]]*=[[:space:]]*\[' providers.tf; then
+            echo "::error::the cloud block in providers.tf pins one workspace, so TF_WORKSPACE cannot route each environment to its own state. Dispatch one environment at a time, or switch to tags = [\"$WS_PREFIX\"] — see README section 2."
+            exit 1
+          fi
+
+          echo "environments=$JSON" >> "$GITHUB_OUTPUT"
+          echo "### Planned order" >> "$GITHUB_STEP_SUMMARY"
+          jq -r 'to_entries[]|"\(.key+1). `\(.value)`"' <<<"$JSON" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: resolve
+    name: ${{ matrix.environment }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    strategy:
+      max-parallel: 1 # serialize: this is the promotion order
+      fail-fast: true # a failed env cancels the ones after it
+      matrix:
+        environment: ${{ fromJSON(needs.resolve.outputs.environments) }}
+    # Resolves vars.* to this env's values and applies its protection rules.
+    environment: ${{ matrix.environment }}
+    # One state per env, so serialize per env rather than across all of them.
+    concurrency:
+      group: ${{ vars.TFC_WORKSPACE_PREFIX }}-${{ matrix.environment }}
+      cancel-in-progress: false
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_TOKEN_app_terraform_io: ${{ secrets.TF_API_TOKEN }}
+      ORG: ${{ vars.TF_CLOUD_ORGANIZATION }}
+      TF_VERSION: "1.15.5"
+      ENV_NAME: ${{ matrix.environment }}
+      WS_PREFIX: ${{ vars.TFC_WORKSPACE_PREFIX }}
+      TFC_PROJECT_NAME: ${{ vars.TF_CLOUD_PROJECT }}
+      # Consulted only when the cloud block selects by tag; a `name` block
+      # names its own workspace and Terraform ignores this.
+      TF_WORKSPACE: ${{ vars.TFC_WORKSPACE_PREFIX }}-${{ matrix.environment }}
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Resolve paths
+        id: envr
+        run: |
+          set -euo pipefail
+          VAR_FILE=""
+          for c in "$ENV_NAME.tfvars" "envs/$ENV_NAME.tfvars"; do
+            [[ -f "$c" ]] && { VAR_FILE="$c"; break; }
+          done
+          [[ -n "$VAR_FILE" ]] || { echo "::error::no tfvars for '$ENV_NAME'"; exit 1; }
+
+          {
+            echo "var_file=$VAR_FILE"
+            echo "ws=$WS_PREFIX-$ENV_NAME"
+          } >> "$GITHUB_OUTPUT"
+
+      # Remote runs ignore a CLI -var-file, so rename the chosen tfvars to
+      # *.auto.tfvars, which the uploaded config auto-loads. Only the selected
+      # env is copied, so the other tfvars never applies.
+      - name: Assemble config
+        id: render
+        env:
+          VAR_FILE: ${{ steps.envr.outputs.var_file }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/lz"
+          mkdir -p "$WORK"
+          cp ./*.tf "$WORK"/
+          cp "$VAR_FILE" "$WORK/ci.auto.tfvars"
+          if grep -rqE '^[[:space:]]*backend[[:space:]]+"' "$WORK"/*.tf; then
+            echo "::error::config declares a backend block; state lives in HCP Terraform"; exit 1
+          fi
+          echo "work=$WORK" >> "$GITHUB_OUTPUT"
+
+      - name: init
+        id: init
+        working-directory: ${{ steps.render.outputs.work }}
+        run: |
+          n=0
+          until terraform init -input=false; do
+            n=$((n+1))
+            [ "$n" -ge 3 ] && { echo "::error::terraform init failed after $n attempts"; exit 1; }
+            echo "::warning::init failed (attempt $n) — retrying in $((n*10))s"
+            sleep $((n*10))
+          done
+
+      - name: plan
+        id: tf_plan
+        if: inputs.plan_only
+        working-directory: ${{ steps.render.outputs.work }}
+        run: terraform plan -input=false -no-color
+
+      # Remote runs don't accept a saved plan file, so apply runs its own plan.
+      - name: apply
+        id: tf_apply
+        if: ${{ !inputs.plan_only }}
+        working-directory: ${{ steps.render.outputs.work }}
+        # Tolerate failure only when a destroy will follow, so a half-applied
+        # test env still gets torn down; "Fail on any error" reports the result.
+        continue-on-error: ${{ inputs.destroy }}
+        run: terraform apply -input=false -no-color -auto-approve
+
+      - name: destroy
+        id: tf_destroy
+        if: always() && inputs.destroy && !inputs.plan_only && steps.init.outcome == 'success'
+        working-directory: ${{ steps.render.outputs.work }}
+        continue-on-error: true
+        # -refresh=false: a provider read bug on a since-deleted resource can't
+        # block teardown and leave stale state behind.
+        run: terraform destroy -input=false -no-color -auto-approve -refresh=false
+
+      - name: Summary
+        if: always()
+        env:
+          WS: ${{ steps.envr.outputs.ws }}
+          VAR_FILE: ${{ steps.envr.outputs.var_file }}
+        run: |
+          {
+            echo "### Landing Zone — $ENV_NAME"
+            echo "- **Execution**: remote (HCP Terraform)"
+            echo "- **Workspace**: \`${WS:-unresolved}\`"
+            echo "- **Var file**: \`${VAR_FILE:-unresolved}\`"
+            echo "- **Plan**: ${{ steps.tf_plan.outcome || 'skipped' }}"
+            echo "- **Apply**: ${{ steps.tf_apply.outcome || 'skipped' }}"
+            echo "- **Destroy**: ${{ steps.tf_destroy.outcome || 'skipped' }}"
+            if [[ -n "${WS:-}" ]]; then
+              echo ""
+              echo "Federated credential subjects this workspace needs on the app in \`TFC_AZURE_RUN_CLIENT_ID\`:"
+              echo "\`\`\`"
+              for phase in plan apply; do
+                echo "organization:$ORG:project:${TFC_PROJECT_NAME:-<project>}:workspace:$WS:run_phase:$phase"
+              done
+              echo "\`\`\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail on any error
+        if: always()
+        run: |
+          fail=0
+          for o in "${{ steps.tf_plan.outcome }}" "${{ steps.tf_apply.outcome }}" "${{ steps.tf_destroy.outcome }}"; do
+            if [[ "$o" == "failure" ]]; then fail=1; fi
+          done
+          exit "$fail"
